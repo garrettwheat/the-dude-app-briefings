@@ -1,0 +1,118 @@
+name: Daily briefing
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '1 0 * * *'
+      timezone: 'America/New_York'
+    - cron: '31 0,3 * * *'
+      timezone: 'America/New_York'
+concurrency:
+  group: daily-briefing-publication
+  cancel-in-progress: false
+permissions: {}
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      deploy: ${{ steps.prepare.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Load the private publisher
+        env:
+          PUBLISHER_BUNDLE: ${{ secrets.BRIEFING_PUBLISHER_BUNDLE }}
+        run: |
+          umask 077
+          python3 -I - <<'PY'
+          import base64, gzip, json, os
+          from pathlib import Path
+          private = Path(os.environ["RUNNER_TEMP"]) / "briefing-publisher"
+          private.mkdir(mode=0o700)
+          try:
+              raw = base64.b64decode(os.environ["PUBLISHER_BUNDLE"], validate=True)
+              bundle = json.loads(gzip.decompress(raw))
+              if set(bundle) != {"program", "sources"}:
+                  raise ValueError()
+              for key, filename in (("program", "publish_day.py"), ("sources", "sources.json")):
+                  if not isinstance(bundle[key], str) or not bundle[key]:
+                      raise ValueError()
+                  (private / filename).write_text(bundle[key], encoding="utf-8")
+          except Exception:
+              raise SystemExit("The private publishing bundle is missing or invalid.") from None
+          PY
+      - name: Exercise the collector on a manual run
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          mkdir -p "$RUNNER_TEMP/probe/articles"
+          python3 - <<'PY'
+          from datetime import datetime, timedelta
+          import os, shutil
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+          now = datetime.now(ZoneInfo("America/New_York"))
+          due = (now - timedelta(minutes=1)).date().isoformat()
+          for file in Path("articles").glob("*.json"):
+              if file.stem < due:
+                  shutil.copyfile(file, Path(os.environ["RUNNER_TEMP"]) / "probe/articles" / file.name)
+          PY
+          private="$RUNNER_TEMP/briefing-publisher"
+          if ! python3 -I "$private/publish_day.py" --output "$RUNNER_TEMP/probe" --sources "$private/sources.json" >/dev/null 2>&1; then
+            echo "::error::The collector could not prepare the verification edition."
+            exit 1
+          fi
+          python3 -I - <<'PY'
+          import json, os
+          from pathlib import Path
+          probe = Path(os.environ["RUNNER_TEMP"]) / "probe"
+          day = json.loads((probe / "index.json").read_text())["dates"][0]
+          edition = json.loads((probe / "articles" / f"{day}.json").read_text())
+          print(f"Verified {day} with {len(edition['items'])} national and {len(edition['localItems'])} regional articles.")
+          PY
+      - name: Publish missing editions
+        id: prepare
+        env:
+          RUN_TYPE: ${{ github.event_name }}
+        run: |
+          private="$RUNNER_TEMP/briefing-publisher"
+          if ! python3 -I "$private/publish_day.py" --output . --sources "$private/sources.json" >/dev/null 2>&1; then
+            echo "::error::The collector could not prepare the daily edition."
+            exit 1
+          fi
+          git add -- articles index.json
+          if git diff --cached --quiet; then
+            if [ "$RUN_TYPE" = workflow_dispatch ]; then echo 'deploy=true' >> "$GITHUB_OUTPUT"; fi
+          else
+            git config user.name "The Dude App Publisher"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "Publish shared daily briefing"
+            git push origin HEAD:main
+            echo 'deploy=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Prepare public site
+        if: steps.prepare.outputs.deploy == 'true'
+        run: |
+          mkdir site
+          cp -R articles index.json index.html site/
+      - uses: actions/upload-pages-artifact@v4
+        if: steps.prepare.outputs.deploy == 'true'
+        with:
+          path: site
+  deploy:
+    needs: publish
+    if: needs.publish.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
