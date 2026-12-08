@@ -6,6 +6,10 @@ on:
       timezone: 'America/New_York'
     - cron: '31 0,3 * * *'
       timezone: 'America/New_York'
+    - cron: '17 11,15,19,22,23 * * *'
+      timezone: 'America/New_York'
+    - cron: '47 22,23 * * *'
+      timezone: 'America/New_York'
 concurrency:
   group: daily-briefing-publication
   cancel-in-progress: false
@@ -74,9 +78,12 @@ jobs:
       - name: Publish missing editions
         run: |
           private="$RUNNER_TEMP/briefing-publisher"
-          if ! python3 -I "$private/publish_day.py" --output . --sources "$private/sources.json" >/dev/null 2>&1; then
+          if ! python3 -I "$private/publish_day.py" --prepare-next --output . --sources "$private/sources.json" >"$RUNNER_TEMP/collection.log" 2>&1; then
             echo "::error::The collector could not prepare the daily edition."
             exit 1
+          fi
+          if grep -q '^::warning::' "$RUNNER_TEMP/collection.log"; then
+            echo "::warning::The current edition is available. Evening preparation will retry."
           fi
           git add -- articles index.json
           if ! git diff --cached --quiet; then
