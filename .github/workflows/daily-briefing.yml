@@ -95,7 +95,7 @@ jobs:
       - name: Prepare public site
         run: |
           mkdir site
-          cp -R articles index.json index.html site/
+          cp -R articles index.json index.html privacy.html site/
       - uses: actions/upload-pages-artifact@v4
         with:
           path: site
